@@ -10,13 +10,76 @@ American-style equity options (model v1.0).
 
 import math
 
-from scipy.optimize import brentq
-
 from .bsm import option_price, vega, intrinsic_value, OptionType
 
 _IV_MIN = 0.001
 _IV_MAX = 5.0
 _VEGA_FLOOR = 1e-10
+_BRENT_RTOL = 4 * 2.220446049250313e-16   # scipy.optimize.brentq default rtol
+
+
+def _brentq(f, xa: float, xb: float, xtol: float = 2e-12,
+            rtol: float = _BRENT_RTOL, maxiter: int = 100) -> float:
+    """
+    Pure Python port of scipy.optimize.brentq (scipy/optimize/Zeros/brentq.c).
+    Same iteration and stopping rule, so results match scipy bit for bit.
+    Raises ValueError on a non-bracketing interval or a NaN function value,
+    RuntimeError when maxiter is exhausted (scipy's disp=True behavior).
+    """
+    def call(x):
+        fx = f(x)
+        if math.isnan(fx):
+            raise ValueError("The function value at x=%f is NaN." % x)
+        return fx
+
+    xpre, xcur = float(xa), float(xb)
+    xblk = fblk = spre = scur = 0.0
+    fpre, fcur = call(xpre), call(xcur)
+    if fpre == 0:
+        return xpre
+    if fcur == 0:
+        return xcur
+    if math.copysign(1.0, fpre) == math.copysign(1.0, fcur):
+        raise ValueError("f(a) and f(b) must have different signs")
+
+    for _ in range(maxiter):
+        if fpre != 0 and fcur != 0 and math.copysign(1.0, fpre) != math.copysign(1.0, fcur):
+            xblk, fblk = xpre, fpre
+            spre = scur = xcur - xpre
+        if abs(fblk) < abs(fcur):
+            xpre, xcur, xblk = xcur, xblk, xcur
+            fpre, fcur, fblk = fcur, fblk, fcur
+
+        delta = (xtol + rtol * abs(xcur)) / 2
+        sbis = (xblk - xcur) / 2
+        if fcur == 0 or abs(sbis) < delta:
+            return xcur
+
+        if abs(spre) > delta and abs(fcur) < abs(fpre):
+            try:
+                if xpre == xblk:
+                    stry = -fcur * (xcur - xpre) / (fcur - fpre)        # interpolate
+                else:
+                    dpre = (fpre - fcur) / (xpre - xcur)                # extrapolate
+                    dblk = (fblk - fcur) / (xblk - xcur)
+                    stry = -fcur * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
+            except ZeroDivisionError:
+                stry = math.nan   # C yields inf/nan here (underflowed f), which forces a bisect
+            if 2 * abs(stry) < min(abs(spre), 3 * abs(sbis) - delta):
+                spre, scur = scur, stry                                 # good short step
+            else:
+                spre = scur = sbis                                      # bisect
+        else:
+            spre = scur = sbis                                          # bisect
+
+        xpre, fpre = xcur, fcur
+        if abs(scur) > delta:
+            xcur += scur
+        else:
+            xcur += delta if sbis > 0 else -delta
+        fcur = call(xcur)
+
+    raise RuntimeError("Failed to converge after %d iterations, value is %s" % (maxiter, xcur))
 
 
 def _initial_guess(market_price, S, K, T) -> float:
@@ -61,6 +124,6 @@ def implied_volatility(
         lo, hi = objective(_IV_MIN), objective(_IV_MAX)
         if lo > 0 or hi < 0:
             return float("nan")
-        return brentq(objective, _IV_MIN, _IV_MAX, xtol=precision, maxiter=max_iter)
+        return _brentq(objective, _IV_MIN, _IV_MAX, xtol=precision, maxiter=max_iter)
     except Exception:
         return float("nan")
