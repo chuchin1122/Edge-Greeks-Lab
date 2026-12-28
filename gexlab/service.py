@@ -332,6 +332,32 @@ def _eth_anchor_stale(
     return False
 
 
+def _eth_parity_spread_ok(parity: dict | None, fallback_spot: float | None = None) -> bool:
+    """True when a parity reading has finite basis and per-strike spread within FUTURES_PARITY_WARN_FRAC of spot."""
+    if not isinstance(parity, dict) or not parity.get("available"):
+        return False
+    basis = parity.get("basis")
+    if not (isinstance(basis, (int, float)) and not isinstance(basis, bool) and math.isfinite(basis)):
+        return False
+    spread = parity.get("spread")
+    if not (isinstance(spread, (int, float)) and not isinstance(spread, bool) and math.isfinite(spread) and spread >= 0):
+        return False
+    spot = parity.get("index_spot")
+    if not (isinstance(spot, (int, float)) and not isinstance(spot, bool) and math.isfinite(spot) and spot > 0):
+        spot = fallback_spot
+    if not (isinstance(spot, (int, float)) and not isinstance(spot, bool) and math.isfinite(spot) and spot > 0):
+        return False
+    return spread <= config.FUTURES_PARITY_WARN_FRAC * spot
+
+
+def _eth_basis_diverges(index: str, prev_basis: float | None, new_basis: float) -> bool:
+    """True when a new clean parity basis diverges sharply from a cached basis anchor."""
+    if prev_basis is None or not (math.isfinite(prev_basis) and math.isfinite(new_basis)):
+        return False
+    tol = float(config.FUTURES.get(index.upper(), {}).get("tolerance", 3.0))
+    return abs(new_basis - prev_basis) > config.ETH_ANCHOR_OVERRIDE_TOL_MULT * tol
+
+
 def _load_eth_base(ticker: str, cal: TradingCalendar | None, now: datetime) -> Chain | None:
     """Load the persisted ETH base chain and restore its non-stale basis anchors if it still has unexpired positive OI."""
     path = _eth_base_path(ticker)
@@ -431,23 +457,33 @@ def _record_eth_basis(
     persist: bool = True,
     cal: TradingCalendar | None = None,
     base_spot_ts: datetime | None = None,
+    allow_override_anchor: bool = False,
 ) -> None:
     """Cache the latest valid basis per (index, contract_symbol). Fresh RTH close anchors take priority over fallback."""
     if basis is None or not math.isfinite(basis):
         return
     key = (index.upper(), contract_symbol)
     updated = False
+    overrode_anchor = False
     with _ETH_LOCK:
         # Drop any rolled/stale contract keys for this index so rollovers invalidate automatically.
         for k in [k for k in _ETH_BASIS if k[0] == key[0] and k != key]:
             del _ETH_BASIS[k]
         prev = _ETH_BASIS.get(key)
         if prev is not None and prev.get("source") == "rth_close_anchor" and source != "rth_close_anchor":
-            if not _eth_anchor_stale(prev.get("as_of"), now=as_of, cal=cal, base_spot_ts=base_spot_ts):
+            stale = _eth_anchor_stale(prev.get("as_of"), now=as_of, cal=cal, base_spot_ts=base_spot_ts)
+            diverges = allow_override_anchor and _eth_basis_diverges(key[0], prev.get("basis"), float(basis))
+            if not stale and not diverges:
                 return
+            if not stale and diverges:
+                overrode_anchor = True
+                log.warning(
+                    "Overriding anomalous same-day ETH basis anchor for %s %s (old=%.4f source=%s as_of=%s, new=%.4f source=%s)",
+                    key[0], contract_symbol, float(prev["basis"]), prev.get("source"), prev.get("as_of"), float(basis), source,
+                )
         _ETH_BASIS[key] = {"basis": float(basis), "source": source, "as_of": as_of}
         updated = True
-    if persist and updated and source == "rth_close_anchor" and key[0] in config.ETH_IMPLIED_TICKERS:
+    if persist and updated and (source == "rth_close_anchor" or overrode_anchor) and key[0] in config.ETH_IMPLIED_TICKERS:
         _persist_eth_basis_anchor(key[0], contract_symbol, float(basis), source, as_of)
 
 
@@ -472,8 +508,32 @@ def _get_eth_basis(
             log.info("Discarding stale ETH basis anchor for %s %s (as_of=%s)", index, contract.symbol, hit.get("as_of"))
             del _ETH_BASIS[key]
             hit = None
-    if hit is not None and math.isfinite(hit["basis"]):
-        return float(hit["basis"]), str(hit["source"])
+        hit_copy = dict(hit) if hit is not None else None
+    if hit_copy is not None and math.isfinite(hit_copy["basis"]):
+        if (hit_copy.get("source") == "rth_close_anchor" and not hit_copy.get("eth_checked")
+                and schwab.connected() and not schwab.cooling_down(f"{index} futures")):
+            try:
+                band = base_spot * config.FUTURES_STRIKE_BAND
+                spot, snaps = schwab.quarterly_quotes(index, contract.expiry, max(0.0, base_spot - band),
+                                                      base_spot + band, now, cal)
+                payload = futures.alpaca_payload(index, spot, snaps, vendor="schwab")
+                par = futures.parity_block(contract, payload, now, cal)
+                if _eth_parity_spread_ok(par, fallback_spot=base_spot):
+                    par_basis = float(par["basis"])
+                    if _eth_basis_diverges(index, hit_copy["basis"], par_basis):
+                        _record_eth_basis(
+                            index, contract.symbol, par_basis, source="parity_fallback",
+                            as_of=now, cal=cal, base_spot_ts=base_spot_ts,
+                            allow_override_anchor=True,
+                        )
+                        return par_basis, "parity_fallback"
+                    with _ETH_LOCK:
+                        cur = _ETH_BASIS.get(key)
+                        if cur is not None and cur.get("as_of") == hit_copy.get("as_of"):
+                            cur["eth_checked"] = True
+            except Exception:  # noqa: BLE001 - ETH anchor sanity check must never break closed-market view
+                pass
+        return float(hit_copy["basis"]), str(hit_copy["source"])
 
     # Fallback: compute parity basis once from Schwab quarterly AM quotes if available.
     if not (schwab.connected() and not schwab.cooling_down(f"{index} futures")):
@@ -486,7 +546,12 @@ def _get_eth_basis(
         par = futures.parity_block(contract, payload, now, cal)
         if par.get("available") and par.get("basis") is not None and math.isfinite(par["basis"]):
             basis = float(par["basis"])
-            _record_eth_basis(index, contract.symbol, basis, source="parity_fallback", as_of=now, cal=cal, base_spot_ts=base_spot_ts)
+            if _eth_parity_spread_ok(par, fallback_spot=base_spot):
+                _record_eth_basis(
+                    index, contract.symbol, basis, source="parity_fallback",
+                    as_of=now, cal=cal, base_spot_ts=base_spot_ts,
+                    allow_override_anchor=True,
+                )
             return basis, "parity_fallback"
     except Exception:  # noqa: BLE001 - ETH basis fallback must never break closed-market view
         return None
@@ -1607,11 +1672,31 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
                                 payload=futures.alpaca_payload(index, spot, snaps, vendor="schwab"),
                                 trade_at=trade_at, latest_trade=latest, override_price=override_price,
                                 override_basis=override_basis)
-            if res.get("parity", {}).get("available") and res["parity"].get("basis") is not None:
-                _record_eth_basis(index, c.symbol, res["parity"]["basis"],
-                                  source="rth_close_anchor" if cal.market_open(now) else "parity_fallback",
-                                  as_of=now,
-                                  cal=cal)
+            par = res.get("parity") or {}
+            if par.get("available") and par.get("basis") is not None:
+                spread_ok = _eth_parity_spread_ok(par, fallback_spot=S)
+                if cal.market_open(now):
+                    if spread_ok:
+                        _record_eth_basis(index, c.symbol, par["basis"],
+                                          source="rth_close_anchor",
+                                          as_of=now,
+                                          cal=cal)
+                    else:
+                        log.info(
+                            "Skipping noisy RTH ETH basis anchor for %s %s (basis=%.4f spread=%s spot=%s)",
+                            index, c.symbol, float(par["basis"]), par.get("spread"), par.get("index_spot") or S,
+                        )
+                elif spread_ok:
+                    _record_eth_basis(index, c.symbol, par["basis"],
+                                      source="parity_fallback",
+                                      as_of=now,
+                                      cal=cal,
+                                      allow_override_anchor=True)
+                else:
+                    log.info(
+                        "Skipping noisy ETH parity fallback basis for %s %s (basis=%.4f spread=%s spot=%s)",
+                        index, c.symbol, float(par["basis"]), par.get("spread"), par.get("index_spot") or S,
+                    )
             return res
         except SourceError as e:
             log.warning("Schwab futures quotes for %s failed, using the fallback source: %s", index, e)
