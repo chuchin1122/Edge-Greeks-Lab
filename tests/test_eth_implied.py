@@ -350,3 +350,90 @@ def test_eth_base_atomic_persistence_skips_zero_oi_and_preserves_valid_file(monk
     service._save_eth_base(_zero_oi_overnight_chain(), CAL, ETH_NOW)
     assert path.read_text(encoding="utf-8") == saved_text
 
+
+def test_stale_cross_day_rth_anchor_discarded_and_overwritten_by_parity_fallback(monkeypatch, tmp_path):
+    _reset_eth_state()
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(config, "ETH_IMPLIED_ENABLED", True)
+    monkeypatch.setenv("GEXLAB_DEMO", "0")
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+
+    # Dec 22 close chain with an older Dec 18 rth_close_anchor persisted on disk.
+    dec22_close = datetime(2026, 12, 22, 21, 0, 0, tzinfo=UTC)
+    dec22_eth = datetime(2026, 12, 23, 0, 0, 0, tzinfo=UTC)
+    front = futures.front_contract("SPX", date(2026, 12, 22))
+    d_alive = date(2026, 12, 23)
+    contracts = G.finalize(
+        [Contract(symbol="SPXW261223C06000000", root="SPXW", expiry=d_alive, settlement="PM",
+                  strike=6000.0, type="call", multiplier=100, oi=2000, iv=0.16, valid=True)],
+        6000.0, dec22_close, CAL,
+    )
+    base_dec22 = Chain(
+        ticker="SPX", as_of=dec22_close,
+        spot=Spot(price=6000.0, ts=dec22_close, source="schwab", basis="regular_close"),
+        feed="schwab", contracts=contracts, oi_date="2026-12-21",
+        raw_hash="dec22-hash", valuation_ts=dec22_close, oi_source="schwab",
+    )
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=CLOSE_TS, persist=False)
+    service._save_eth_base(base_dec22, CAL, dec22_close)
+
+    # 1. _load_eth_base discards stale Dec 18 anchor when base spot is Dec 22.
+    _reset_eth_state()
+    loaded = service._load_eth_base("SPX", CAL, dec22_eth)
+    assert loaded is not None
+    assert ("SPX", front.symbol) not in service._ETH_BASIS
+
+    # 2. In-memory stale rth_close_anchor is discarded by _get_eth_basis and falls back to parity_block().
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=CLOSE_TS, persist=False)
+    monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a, **k: (
+        Spot(price=6000.0, ts=dec22_close, source="schwab", basis="regular_close"),
+        {f"SPX{front.expiry:%y%m%d}C06000000": {"latestQuote": {"bp": 100.0, "ap": 101.0}},
+         f"SPX{front.expiry:%y%m%d}P06000000": {"latestQuote": {"bp": 66.0, "ap": 67.0}}},
+    ))
+    monkeypatch.setattr(futures, "parity_block", lambda *a, **k: {"available": True, "basis": 34.05})
+    got = service._get_eth_basis("SPX", front, 6000.0, dec22_eth, CAL, base_spot_ts=dec22_close)
+    assert got == (pytest.approx(34.05), "parity_fallback")
+    assert service._ETH_BASIS[("SPX", front.symbol)]["source"] == "parity_fallback"
+
+    # 3. Stale rth_close_anchor can be directly overwritten by a valid post-close parity_fallback.
+    service._ETH_BASIS.clear()
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=CLOSE_TS, persist=False)
+    service._record_eth_basis("SPX", front.symbol, 33.92, source="parity_fallback", as_of=dec22_eth, persist=False, cal=CAL, base_spot_ts=dec22_close)
+    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(33.92)
+    assert service._ETH_BASIS[("SPX", front.symbol)]["source"] == "parity_fallback"
+
+
+def test_early_close_eth_falls_back_to_parity_and_keeps_same_day_rth_anchor(monkeypatch):
+    _reset_eth_state()
+    monkeypatch.setattr(config, "ETH_IMPLIED_ENABLED", True)
+    monkeypatch.setenv("GEXLAB_DEMO", "0")
+    monkeypatch.setattr(schwab, "connected", lambda: True)
+
+    early_cal = TradingCalendar.from_alpaca([
+        {"date": "2026-12-23", "open": "09:30", "close": "16:00"},
+        {"date": "2026-12-24", "open": "09:30", "close": "13:00"},
+        {"date": "2026-12-28", "open": "09:30", "close": "16:00"},
+    ])
+    dec23_rth = datetime(2026, 12, 23, 20, 55, 0, tzinfo=UTC)
+    dec24_rth = datetime(2026, 12, 24, 17, 30, 0, tzinfo=UTC)   # 12:30 ET before 13:00 ET early close
+    dec24_eth = datetime(2026, 12, 24, 19, 30, 0, tzinfo=UTC)   # 14:30 ET after 13:00 ET early close
+    front = futures.front_contract("SPX", date(2026, 12, 24))
+
+    # Stale Dec 23 anchor is discarded after Dec 24 13:00 ET early close and falls back to parity.
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=dec23_rth, persist=False)
+    monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a, **k: (
+        Spot(price=6000.0, ts=dec24_eth, source="schwab", basis="regular_close"), {},
+    ))
+    monkeypatch.setattr(futures, "parity_block", lambda *a, **k: {"available": True, "basis": 33.92})
+    got = service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal)
+    assert got == (pytest.approx(33.92), "parity_fallback")
+
+    # Fresh same-day Dec 24 RTH anchor (12:30 ET) is preserved after 13:00 ET close and blocks parity_fallback overwrite.
+    service._ETH_BASIS.clear()
+    service._record_eth_basis("SPX", front.symbol, 34.05, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
+    service._record_eth_basis("SPX", front.symbol, 45.0, source="parity_fallback", as_of=dec24_eth, persist=False, cal=early_cal)
+    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(34.05)
+    assert service._ETH_BASIS[("SPX", front.symbol)]["source"] == "rth_close_anchor"
+    assert service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal) == (pytest.approx(34.05), "rth_close_anchor")
+
+

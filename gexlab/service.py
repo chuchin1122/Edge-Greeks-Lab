@@ -309,8 +309,31 @@ def _persist_eth_basis_anchor(index: str, contract_symbol: str, basis: float, so
         return
 
 
+def _eth_anchor_stale(
+    anchor_as_of: datetime | None,
+    *,
+    now: datetime,
+    cal: TradingCalendar | None,
+    base_spot_ts: datetime | None = None,
+) -> bool:
+    """True when a cached basis anchor predates the base spot session or the latest session close date."""
+    if anchor_as_of is None:
+        return True
+    anchor_ny_date = anchor_as_of.astimezone(NY).date()
+    if cal is not None:
+        try:
+            last_close_dt = cal.last_close(now)
+            if anchor_ny_date < last_close_dt.astimezone(NY).date():
+                return True
+        except ValueError:
+            pass
+    if base_spot_ts is not None and anchor_ny_date < base_spot_ts.astimezone(NY).date():
+        return True
+    return False
+
+
 def _load_eth_base(ticker: str, cal: TradingCalendar | None, now: datetime) -> Chain | None:
-    """Load the persisted ETH base chain and restore its basis anchors if it still has unexpired positive OI."""
+    """Load the persisted ETH base chain and restore its non-stale basis anchors if it still has unexpired positive OI."""
     path = _eth_base_path(ticker)
     if config.is_demo() or not path.is_file():
         return None
@@ -323,17 +346,6 @@ def _load_eth_base(ticker: str, cal: TradingCalendar | None, now: datetime) -> C
     if str(data.get("ticker") or "").upper() != ticker.upper():
         return None
 
-    anchors = data.get("basis_anchors")
-    if isinstance(anchors, dict):
-        for sym, val in anchors.items():
-            if not isinstance(val, dict):
-                continue
-            b = val.get("basis")
-            src = str(val.get("source") or "parity_fallback")
-            ts = _parse_iso_dt(val.get("as_of")) or now
-            if isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b):
-                _record_eth_basis(ticker, str(sym), float(b), source=src, as_of=ts, persist=False)
-
     spot_d = data.get("spot")
     as_of = _parse_iso_dt(data.get("as_of"))
     val_ts = _parse_iso_dt(data.get("valuation_ts")) or as_of
@@ -343,6 +355,20 @@ def _load_eth_base(ticker: str, cal: TradingCalendar | None, now: datetime) -> C
     spot_ts = _parse_iso_dt(spot_d.get("ts")) or as_of
     if not (isinstance(spot_px, (int, float)) and not isinstance(spot_px, bool) and math.isfinite(spot_px) and spot_px > 0):
         return None
+
+    anchors = data.get("basis_anchors")
+    if isinstance(anchors, dict):
+        for sym, val in anchors.items():
+            if not isinstance(val, dict):
+                continue
+            b = val.get("basis")
+            src = str(val.get("source") or "parity_fallback")
+            ts = _parse_iso_dt(val.get("as_of"))
+            if _eth_anchor_stale(ts, now=now, cal=cal, base_spot_ts=spot_ts):
+                log.info("Ignoring stale persisted ETH basis anchor for %s %s (as_of=%s)", ticker, sym, val.get("as_of"))
+                continue
+            if isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b):
+                _record_eth_basis(ticker, str(sym), float(b), source=src, as_of=ts, persist=False, cal=cal, base_spot_ts=spot_ts)
 
     contracts: list[Contract] = []
     for row in data.get("contracts") or []:
@@ -403,8 +429,10 @@ def _record_eth_basis(
     source: str,
     as_of: datetime,
     persist: bool = True,
+    cal: TradingCalendar | None = None,
+    base_spot_ts: datetime | None = None,
 ) -> None:
-    """Cache the latest valid basis per (index, contract_symbol). RTH close anchors take priority over fallback."""
+    """Cache the latest valid basis per (index, contract_symbol). Fresh RTH close anchors take priority over fallback."""
     if basis is None or not math.isfinite(basis):
         return
     key = (index.upper(), contract_symbol)
@@ -415,15 +443,24 @@ def _record_eth_basis(
             del _ETH_BASIS[k]
         prev = _ETH_BASIS.get(key)
         if prev is not None and prev.get("source") == "rth_close_anchor" and source != "rth_close_anchor":
-            return
+            if not _eth_anchor_stale(prev.get("as_of"), now=as_of, cal=cal, base_spot_ts=base_spot_ts):
+                return
         _ETH_BASIS[key] = {"basis": float(basis), "source": source, "as_of": as_of}
         updated = True
     if persist and updated and source == "rth_close_anchor" and key[0] in config.ETH_IMPLIED_TICKERS:
         _persist_eth_basis_anchor(key[0], contract_symbol, float(basis), source, as_of)
 
 
-def _get_eth_basis(index: str, contract, base_spot: float, now: datetime, cal: TradingCalendar | None) -> tuple[float, str] | None:
-    """Return (basis, basis_source) for (index, contract.symbol), preferring RTH anchor then parity_block()."""
+def _get_eth_basis(
+    index: str,
+    contract,
+    base_spot: float,
+    now: datetime,
+    cal: TradingCalendar | None,
+    *,
+    base_spot_ts: datetime | None = None,
+) -> tuple[float, str] | None:
+    """Return (basis, basis_source) for (index, contract.symbol), preferring fresh RTH anchor then parity_block()."""
     from gexlab import futures
 
     key = (index.upper(), contract.symbol)
@@ -431,6 +468,10 @@ def _get_eth_basis(index: str, contract, base_spot: float, now: datetime, cal: T
         for k in [k for k in _ETH_BASIS if k[0] == key[0] and k != key]:
             del _ETH_BASIS[k]
         hit = _ETH_BASIS.get(key)
+        if hit is not None and _eth_anchor_stale(hit.get("as_of"), now=now, cal=cal, base_spot_ts=base_spot_ts):
+            log.info("Discarding stale ETH basis anchor for %s %s (as_of=%s)", index, contract.symbol, hit.get("as_of"))
+            del _ETH_BASIS[key]
+            hit = None
     if hit is not None and math.isfinite(hit["basis"]):
         return float(hit["basis"]), str(hit["source"])
 
@@ -445,7 +486,7 @@ def _get_eth_basis(index: str, contract, base_spot: float, now: datetime, cal: T
         par = futures.parity_block(contract, payload, now, cal)
         if par.get("available") and par.get("basis") is not None and math.isfinite(par["basis"]):
             basis = float(par["basis"])
-            _record_eth_basis(index, contract.symbol, basis, source="parity_fallback", as_of=now)
+            _record_eth_basis(index, contract.symbol, basis, source="parity_fallback", as_of=now, cal=cal, base_spot_ts=base_spot_ts)
             return basis, "parity_fallback"
     except Exception:  # noqa: BLE001 - ETH basis fallback must never break closed-market view
         return None
@@ -477,7 +518,8 @@ def _derive_eth_chain(base_chain: Chain, cal: TradingCalendar | None, now: datet
         using_persisted = True
 
     contract = futures.front_contract(ticker, ny_today(now))
-    basis_info = _get_eth_basis(ticker, contract, base_spot, now, cal)
+    base_spot_ts = base_chain.spot.ts if base_chain.spot is not None else None
+    basis_info = _get_eth_basis(ticker, contract, base_spot, now, cal, base_spot_ts=base_spot_ts)
     if basis_info is None:
         return None
     basis, basis_source = basis_info
@@ -1568,7 +1610,8 @@ def futures_view(ticker: str, override_price: float | None = None, override_basi
             if res.get("parity", {}).get("available") and res["parity"].get("basis") is not None:
                 _record_eth_basis(index, c.symbol, res["parity"]["basis"],
                                   source="rth_close_anchor" if cal.market_open(now) else "parity_fallback",
-                                  as_of=now)
+                                  as_of=now,
+                                  cal=cal)
             return res
         except SourceError as e:
             log.warning("Schwab futures quotes for %s failed, using the fallback source: %s", index, e)
