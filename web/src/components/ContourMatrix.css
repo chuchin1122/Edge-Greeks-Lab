@@ -638,6 +638,11 @@
   color: var(--text-2);
 }
 
+.cm-tip-fut {
+  color: var(--amber, #c9a25e);
+  font-variant-numeric: tabular-nums;
+}
+
 .cm-tip-tag {
   color: #fcfdbf;
   font-weight: 600;

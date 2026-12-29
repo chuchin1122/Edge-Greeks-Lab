@@ -198,6 +198,7 @@ export default function ContourMatrix({
   rangePct,
   selectedExpiries = [],
   fut,
+  futRef = null,
   indexEq = null,
   height,
   refreshKey,
@@ -221,6 +222,7 @@ export default function ContourMatrix({
   rangePct: number;
   selectedExpiries?: string[];
   fut?: FutConv | null;
+  futRef?: FutConv | null;
   indexEq?: IndexEq | null;
   height: number;
   refreshKey: string | null;
@@ -1209,7 +1211,14 @@ export default function ContourMatrix({
                   );
                 })}
                 {rowTotals[i] === null || rowTotals[i] === undefined ? (
-                  <td className="net cm-missing">—</td>
+                  <td
+                    className="net cm-missing"
+                    onMouseMove={(e) =>
+                      onMove(e, k, "Net (visible)", null, null, null, null, false, false, false)
+                    }
+                  >
+                    &mdash;
+                  </td>
                 ) : metric === "align" ? (() => {
                   const gRt = gexRowTotals[i] ?? null;
                   const vRt = vexRowTotals[i] ?? null;
@@ -1226,7 +1235,12 @@ export default function ContourMatrix({
                             ? "aligned_neg"
                             : "diverged";
                   return (
-                    <td className={`net cm-align-cell ${alignClassOf(rState)}`}>
+                    <td
+                      className={`net cm-align-cell ${alignClassOf(rState)}`}
+                      onMouseMove={(e) =>
+                        onMove(e, k, "Net (visible)", gRt, vRt, rState, null, false, false, false)
+                      }
+                    >
                       {alignPairToken(gRt, vRt, rState)}
                     </td>
                   );
@@ -1242,7 +1256,22 @@ export default function ContourMatrix({
                     <td
                       className={`net${rowAllFb ? " cm-vol-fb" : ""}`}
                       style={{ backgroundColor: paint.bg, color: paint.fg }}
-                      title={rowAllFb ? "All visible contracts at this strike have OI=0 and use today's volume fallback." : undefined}
+                      onMouseMove={(e) =>
+                        onMove(
+                          e,
+                          k,
+                          "Net (visible)",
+                          gexRowTotals[i] ?? null,
+                          vexRowTotals[i] ?? null,
+                          null,
+                          null,
+                          false,
+                          false,
+                          false,
+                          undefined,
+                          rowAllFb,
+                        )
+                      }
                     >
                       {compactGex(rt)}
                     </td>
@@ -1301,6 +1330,15 @@ export default function ContourMatrix({
               {hover.isMaxAbs && <span className="cm-tip-tag"> max |cell|</span>}
               {!hover.isMaxAbs && hover.isMaxPos && <span className="cm-tip-tag"> max +</span>}
             </div>
+            {!fut && futRef && futRef.symbol && Number.isFinite(futRef.tick) && futRef.tick > 0 && (() => {
+              const eq = toFut(hover.strike, futRef);
+              if (eq === null || !Number.isFinite(eq)) return null;
+              return (
+                <div className="cm-tip-fut">
+                  {futRef.symbol} {futPx(eq)}
+                </div>
+              );
+            })()}
             {hover.gexValue === null && hover.vexValue === null ? (
               <div className="cm-tip-muted">No valid contract data</div>
             ) : (

@@ -261,12 +261,13 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
   const futQ = useAsync<FuturesView>(
     () => api.futures(ticker, { overrideBasis: ov?.basis }),
     [ticker, childRefreshKey, ov?.basis],
-    (futOn || isIdxEtf) && m !== null,
+    futOk && m !== null,
     apiKeys.futures(ticker, { overrideBasis: ov?.basis }),
   );
   const futMatch = futQ.data && futQ.data.ticker === ticker ? futQ.data : null;
   const futData = futOn ? futMatch : null;
   const conv = futOn ? convOf(futData) : null;
+  const futRef = priceView === "index" && futOk ? convOf(futMatch) : null;
   const rawIdxRatio = futMatch?.ratio?.value ?? futMatch?.convert?.ratio ?? null;
   const indexEq: IndexEq | null =
     priceView === "index" &&
@@ -537,6 +538,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
         rangePct={rangePct}
         selectedExpiries={selKey.split(",").filter(Boolean)}
         fut={conv}
+        futRef={futRef}
         indexEq={indexEq}
         height={chartH}
         refreshKey={childRefreshKey}
@@ -602,7 +604,7 @@ export default function LiveMap({ initialTicker, onTicker }: { initialTicker: st
         />
       }
     >
-      <HeatPanel ticker={ticker} view={view} positions={positions} setPositions={setPositions} expiries={selKey.split(",").filter(Boolean)} rangePct={candleView && range === null ? Math.max(5, autoRange) : rangePct} fitDay={range === null} fut={conv} indexEq={indexEq} height={chartH} refreshKey={childRefreshKey} signedMode={signedMode} volDrift={m?.vol_drift ?? null} />
+      <HeatPanel ticker={ticker} view={view} positions={positions} setPositions={setPositions} expiries={selKey.split(",").filter(Boolean)} rangePct={candleView && range === null ? Math.max(5, autoRange) : rangePct} fitDay={range === null} fut={conv} futRef={futRef} indexEq={indexEq} height={chartH} refreshKey={childRefreshKey} signedMode={signedMode} volDrift={m?.vol_drift ?? null} />
     </Panel>
   ) : (
     <Panel

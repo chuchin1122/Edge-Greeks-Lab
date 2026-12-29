@@ -874,7 +874,7 @@ export function PositionsSwitch({ positions, setPositions }: { positions: HeatPo
   );
 }
 
-export function HeatPanel({ ticker, view, positions, setPositions, expiries, rangePct, fitDay, fut, indexEq = null, height, refreshKey, signedMode, volDrift }: {
+export function HeatPanel({ ticker, view, positions, setPositions, expiries, rangePct, fitDay, fut, futRef = null, indexEq = null, height, refreshKey, signedMode, volDrift }: {
   ticker: string;
   positions: HeatPositions;
   setPositions: (p: HeatPositions) => void;
@@ -884,6 +884,7 @@ export function HeatPanel({ ticker, view, positions, setPositions, expiries, ran
   /** Auto range: zoom the candle views to the day's prices. Off when the user picked a +-% range. */
   fitDay: boolean;
   fut?: FutConv | null;
+  futRef?: FutConv | null;
   indexEq?: IndexEq | null;
   height: number;
   refreshKey: string | null;
@@ -969,6 +970,7 @@ export function HeatPanel({ ticker, view, positions, setPositions, expiries, ran
           rangePct={rangePct}
           selectedExpiries={expiries}
           fut={fut}
+          futRef={futRef}
           indexEq={indexEq}
           height={bodyH}
           refreshKey={refreshKey}

@@ -102,6 +102,7 @@ export default function SplitView({
   rangePct,
   selectedExpiries,
   fut,
+  futRef = null,
   indexEq = null,
   height,
   refreshKey,
@@ -115,6 +116,7 @@ export default function SplitView({
   rangePct: number;
   selectedExpiries: string[];
   fut?: FutConv | null;
+  futRef?: FutConv | null;
   indexEq?: IndexEq | null;
   height: number;
   refreshKey: string | null;
@@ -522,6 +524,7 @@ export default function SplitView({
           rangePct={rangePct}
           selectedExpiries={selectedExpiries}
           fut={fut}
+          futRef={futRef}
           indexEq={indexEq}
           height={height}
           refreshKey={refreshKey}
