@@ -437,7 +437,7 @@ def test_early_close_eth_falls_back_to_parity_and_keeps_same_day_rth_anchor(monk
     assert service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal) == (pytest.approx(34.05), "rth_close_anchor")
 
 
-def test_futures_view_rejects_noisy_spread_and_allows_clean_eth_override(monkeypatch, tmp_path):
+def test_futures_view_rejects_noisy_spread_and_preserves_rth_anchor_in_eth(monkeypatch, tmp_path):
     _reset_eth_state()
     monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(config, "ETH_IMPLIED_ENABLED", True)
@@ -451,17 +451,17 @@ def test_futures_view_rejects_noisy_spread_and_allows_clean_eth_override(monkeyp
         {"date": "2026-12-24", "open": "09:30", "close": "13:00"},
         {"date": "2026-12-28", "open": "09:30", "close": "16:00"},
     ])
-    dec24_rth = datetime(2026, 12, 24, 17, 34, 23, tzinfo=UTC)  # 12:34:23 ET before 13:00 ET close
+    dec24_rth = datetime(2026, 12, 24, 17, 59, 0, tzinfo=UTC)   # 12:59:00 ET before 13:00 ET close
     dec24_eth = datetime(2026, 12, 24, 19, 30, 0, tzinfo=UTC)   # 14:30:00 ET after 13:00 ET close
     front = futures.front_contract("SPX", date(2026, 12, 24))
 
-    base_spot = Spot(price=6000.0, ts=dec24_rth, source="schwab", basis="live")
+    base_spot = Spot(price=7430.92, ts=dec24_rth, source="schwab", basis="live")
     base_chain = Chain(
         ticker="SPX", as_of=dec24_rth, spot=base_spot, feed="schwab",
         contracts=G.finalize(
-            [Contract(symbol="SPXW261228C06000000", root="SPXW", expiry=date(2026, 12, 28),
-                      settlement="PM", strike=6000.0, type="call", multiplier=100, oi=2000, iv=0.16, valid=True)],
-            6000.0, dec24_rth, early_cal,
+            [Contract(symbol="SPXW261228C07430000", root="SPXW", expiry=date(2026, 12, 28),
+                      settlement="PM", strike=7430.0, type="call", multiplier=100, oi=2000, iv=0.16, valid=True)],
+            7430.92, dec24_rth, early_cal,
         ),
         oi_date="2026-12-23", raw_hash="dec24-hash", valuation_ts=dec24_rth, oi_source="schwab",
     )
@@ -470,45 +470,82 @@ def test_futures_view_rejects_noisy_spread_and_allows_clean_eth_override(monkeyp
     monkeypatch.setattr(service, "get_calendar", lambda _now=None: early_cal)
     monkeypatch.setattr(schwab, "quarterly_quotes", lambda *a, **k: (base_spot, {}))
 
-    # 1. Wide spread during RTH quiet period must NOT write rth_close_anchor.
+    # 1. Wide spread during RTH must NOT write rth_close_anchor.
     monkeypatch.setattr(service, "utc_now", lambda: dec24_rth)
     monkeypatch.setattr(futures, "build", lambda *a, **k: {
         "available": True,
-        "parity": {"available": True, "basis": 62.9073, "spread": 8.5, "index_spot": 6000.0},
+        "reason": None,
+        "basis": {"value": 62.91, "source": "parity", "label": "parity estimate"},
+        "convert": {"ratio": 1.0, "basis": 62.91, "tick": config.FUTURES_TICK},
+        "warnings": [],
+        "parity": {"available": True, "basis": 62.91, "spread": 8.5, "index_spot": 7430.92},
     })
     service.futures_view("SPX")
     assert ("SPX", front.symbol) not in service._ETH_BASIS
 
-    # 2. Seed a poisoned same-day rth_close_anchor (simulating stale spot with tight spread) and persist it.
-    service._record_eth_basis("SPX", front.symbol, 62.9073, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
+    # 2. Seed valid Dec 24 RTH close anchor (+62.91) and persist it.
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
     service._save_eth_base(base_chain, early_cal, dec24_rth)
     path = service._eth_base_path("SPX")
-    assert "62.9073" in path.read_text(encoding="utf-8")
+    assert "62.91" in path.read_text(encoding="utf-8")
 
-    # 3. Noisy ETH parity fallback must NOT override the anchor.
+    # 3. Clean post-close parity (live options minus frozen spot: +35.64 after a 27 pt ETH drop)
+    # must NOT overwrite the same-day rth_close_anchor, and futures_view aligns to +62.91.
     monkeypatch.setattr(service, "utc_now", lambda: dec24_eth)
     monkeypatch.setattr(futures, "build", lambda *a, **k: {
         "available": True,
-        "parity": {"available": True, "basis": 34.50, "spread": 9.0, "index_spot": 6000.0},
+        "reason": None,
+        "basis": {"value": 35.64, "source": "parity", "label": "parity estimate"},
+        "convert": {"ratio": 1.0, "basis": 35.64, "tick": config.FUTURES_TICK},
+        "warnings": [],
+        "parity": {"available": True, "basis": 35.64, "spread": 0.25, "index_spot": 7430.93},
     })
-    service.futures_view("SPX")
-    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(62.9073)
+    out = service.futures_view("SPX")
+    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(62.91)
     assert service._ETH_BASIS[("SPX", front.symbol)]["source"] == "rth_close_anchor"
+    persisted = path.read_text(encoding="utf-8")
+    assert "62.91" in persisted
+    assert "35.64" not in persisted
+    assert out["available"] is True
+    assert out["basis"]["value"] == pytest.approx(62.91)
+    assert out["basis"]["source"] == "parity"
+    assert out["basis"]["label"] == "RTH close anchor"
+    assert out["convert"]["basis"] == pytest.approx(62.91)
+    assert out["parity"]["basis"] == pytest.approx(35.64)
+    assert any("RTH close parity basis (+62.91)" in w for w in out["warnings"])
+    # Index implied spot (/ESH27 7466.50 - 62.91 = 7403.59) converts back cleanly to /ESH27 7466.50.
+    assert futures.to_futures(round(7466.50 - 62.91, 4), out["convert"]["basis"]) == pytest.approx(7466.50)
 
-    # 4. Clean ETH parity fallback diverging > 15 pt overrides the poisoned same-day anchor and persists it.
+    # 4. If post-close parity is unavailable, futures_view still returns the fresh same-day RTH close anchor.
+    monkeypatch.setattr(futures, "build", lambda *a, **k: {
+        "available": False,
+        "reason": "no quotes",
+        "basis": None,
+        "convert": None,
+        "warnings": [],
+        "parity": {"available": False, "basis": None},
+    })
+    out_unavail = service.futures_view("SPX")
+    assert out_unavail["available"] is True
+    assert out_unavail["reason"] is None
+    assert out_unavail["convert"]["basis"] == pytest.approx(62.91)
+
+    # 5. Explicit user override_price keeps the caller's override basis intact.
     monkeypatch.setattr(futures, "build", lambda *a, **k: {
         "available": True,
-        "parity": {"available": True, "basis": 34.50, "spread": 0.25, "index_spot": 6000.0},
+        "reason": None,
+        "basis": {"value": 36.0, "source": "override", "label": "your price"},
+        "convert": {"ratio": 1.0, "basis": 36.0, "tick": config.FUTURES_TICK},
+        "warnings": [],
+        "parity": {"available": True, "basis": 35.64, "spread": 0.25, "index_spot": 7430.93},
     })
-    service.futures_view("SPX")
-    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(34.50)
-    assert service._ETH_BASIS[("SPX", front.symbol)]["source"] == "parity_fallback"
-    persisted = path.read_text(encoding="utf-8")
-    assert "62.9073" not in persisted
-    assert "34.5" in persisted
+    out_ov = service.futures_view("SPX", override_price=7466.93)
+    assert out_ov["basis"] == {"value": 36.0, "source": "override", "label": "your price"}
+    assert out_ov["convert"]["basis"] == pytest.approx(36.0)
+    assert service._ETH_BASIS[("SPX", front.symbol)]["basis"] == pytest.approx(62.91)
 
 
-def test_get_eth_basis_sanity_checks_same_day_anchor_once(monkeypatch, tmp_path):
+def test_get_eth_basis_returns_same_day_anchor_without_parity_override(monkeypatch, tmp_path):
     _reset_eth_state()
     monkeypatch.setattr(config, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(config, "ETH_IMPLIED_ENABLED", True)
@@ -520,17 +557,17 @@ def test_get_eth_basis_sanity_checks_same_day_anchor_once(monkeypatch, tmp_path)
         {"date": "2026-12-24", "open": "09:30", "close": "13:00"},
         {"date": "2026-12-28", "open": "09:30", "close": "16:00"},
     ])
-    dec24_rth = datetime(2026, 12, 24, 17, 34, 23, tzinfo=UTC)
+    dec24_rth = datetime(2026, 12, 24, 17, 59, 0, tzinfo=UTC)
     dec24_eth = datetime(2026, 12, 24, 19, 30, 0, tzinfo=UTC)
     front = futures.front_contract("SPX", date(2026, 12, 24))
 
-    base_spot = Spot(price=6000.0, ts=dec24_rth, source="schwab", basis="regular_close")
+    base_spot = Spot(price=7430.92, ts=dec24_rth, source="schwab", basis="regular_close")
     base_chain = Chain(
         ticker="SPX", as_of=dec24_rth, spot=base_spot, feed="schwab",
         contracts=G.finalize(
-            [Contract(symbol="SPXW261228C06000000", root="SPXW", expiry=date(2026, 12, 28),
-                      settlement="PM", strike=6000.0, type="call", multiplier=100, oi=2000, iv=0.16, valid=True)],
-            6000.0, dec24_rth, early_cal,
+            [Contract(symbol="SPXW261228C07430000", root="SPXW", expiry=date(2026, 12, 28),
+                      settlement="PM", strike=7430.0, type="call", multiplier=100, oi=2000, iv=0.16, valid=True)],
+            7430.92, dec24_rth, early_cal,
         ),
         oi_date="2026-12-23", raw_hash="dec24-hash-2", valuation_ts=dec24_rth, oi_source="schwab",
     )
@@ -538,28 +575,55 @@ def test_get_eth_basis_sanity_checks_same_day_anchor_once(monkeypatch, tmp_path)
 
     def _fake_quotes(*a, **k):
         calls["n"] += 1
-        return Spot(price=6000.0, ts=dec24_eth, source="schwab", basis="regular_close"), {}
+        return Spot(price=7430.93, ts=dec24_eth, source="schwab", basis="regular_close"), {}
 
     monkeypatch.setattr(schwab, "quarterly_quotes", _fake_quotes)
+    monkeypatch.setattr(futures, "parity_block", lambda *a, **k: {
+        "available": True, "basis": 35.64, "spread": 0.25, "index_spot": 7430.93,
+    })
 
-    # 1. Poisoned same-day anchor (62.9073) is overridden by clean divergent parity (35.10) and persisted.
-    service._record_eth_basis("SPX", front.symbol, 62.9073, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
+    # Same-day RTH anchor (+62.91) is returned directly without querying Schwab or being overwritten by +35.64.
+    service._record_eth_basis("SPX", front.symbol, 62.91, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
     service._save_eth_base(base_chain, early_cal, dec24_rth)
-    monkeypatch.setattr(futures, "parity_block", lambda *a, **k: {
-        "available": True, "basis": 35.10, "spread": 0.30, "index_spot": 6000.0,
-    })
-    assert service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal) == (pytest.approx(35.10), "parity_fallback")
-    assert "62.9073" not in service._eth_base_path("SPX").read_text(encoding="utf-8")
+    assert service._get_eth_basis("SPX", front, 7430.92, dec24_eth, early_cal) == (pytest.approx(62.91), "rth_close_anchor")
+    assert service._get_eth_basis("SPX", front, 7430.92, dec24_eth, early_cal) == (pytest.approx(62.91), "rth_close_anchor")
+    assert calls["n"] == 0
+    assert "62.91" in service._eth_base_path("SPX").read_text(encoding="utf-8")
 
-    # 2. Valid same-day anchor (34.05) passes sanity check once and does not re-query Schwab on subsequent calls.
-    calls["n"] = 0
-    service._ETH_BASIS.clear()
-    service._record_eth_basis("SPX", front.symbol, 34.05, source="rth_close_anchor", as_of=dec24_rth, persist=False, cal=early_cal)
-    monkeypatch.setattr(futures, "parity_block", lambda *a, **k: {
-        "available": True, "basis": 34.80, "spread": 0.25, "index_spot": 6000.0,
+    # Even across a weekend (Dec 28 pre-market, /ES already live while last_close is still Dec 24),
+    # futures_view uses eth_implied's anchor without misclassifying it as stale via /ES quote ts.
+    dec28_pre = datetime(2026, 12, 28, 13, 0, 0, tzinfo=UTC)  # 08:00 ET Mon before 09:30 open
+    eth_chain = Chain(
+        ticker="SPX", as_of=dec28_pre,
+        spot=Spot(price=7403.59, ts=dec28_pre, source="schwab_es_eth", basis="eth_es_implied"),
+        feed="schwab", contracts=base_chain.contracts, oi_date="2026-12-23",
+        raw_hash="dec24-hash-2", valuation_ts=dec28_pre, oi_source="schwab",
+        session_mode="eth_es_implied",
+        eth_implied={
+            "futures_symbol": front.symbol,
+            "futures_price": 7466.50,
+            "basis": 62.91,
+            "basis_source": "rth_close_anchor",
+            "implied_spot": 7403.59,
+            "quote_ts": "2026-12-28T13:00:00Z",
+        },
+    )
+    service._CHAINS["SPX"] = service._Entry(eth_chain)
+    monkeypatch.setattr(service, "cached_chain", lambda _t: (eth_chain, service._CHAINS["SPX"], False))
+    monkeypatch.setattr(service, "get_calendar", lambda _now=None: early_cal)
+    monkeypatch.setattr(service, "utc_now", lambda: dec28_pre)
+    monkeypatch.setattr(service, "source_pref", lambda _ticker: "schwab")
+    monkeypatch.setattr(service, "load_credentials", lambda: None)
+    monkeypatch.setattr(futures, "build", lambda *a, **k: {
+        "available": True,
+        "reason": None,
+        "basis": {"value": 35.64, "source": "parity", "label": "parity estimate"},
+        "convert": {"ratio": 1.0, "basis": 35.64, "tick": config.FUTURES_TICK},
+        "warnings": [],
+        "parity": {"available": True, "basis": 35.64, "spread": 0.25, "index_spot": 7430.93},
     })
-    assert service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal) == (pytest.approx(34.05), "rth_close_anchor")
-    assert service._get_eth_basis("SPX", front, 6000.0, dec24_eth, early_cal) == (pytest.approx(34.05), "rth_close_anchor")
-    assert calls["n"] == 1
+    out_pre = service.futures_view("SPX")
+    assert out_pre["basis"]["value"] == pytest.approx(62.91)
+    assert out_pre["convert"]["basis"] == pytest.approx(62.91)
 
 

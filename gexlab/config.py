@@ -363,4 +363,3 @@ ETH_IMPLIED_TICKERS = {"SPX"}    # First release covers SPX via /ES front contra
 ETH_QUOTE_TTL_S = 30             # Refresh /ES quote and recompute ETH-derived chain at most every 30 s.
 ETH_QUOTE_MAX_AGE_S = 180        # Ignore stale /ES quotes (CME maintenance / weekend) and fall back to closed view.
 ETH_MAX_SPOT_DEV_FRAC = 0.15     # Reject implied SPX deviating > 15% from base chain spot.
-ETH_ANCHOR_OVERRIDE_TOL_MULT = 5.0  # Allow clean parity fallback to override a same-day anchor when diff > 5 * tolerance (15 pt SPX).
